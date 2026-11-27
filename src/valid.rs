@@ -10,9 +10,9 @@
 //! and Lemire (*Validating UTF-8 In Less Than One Instruction Per Byte*,
 //! 2021): three nibble-table lookups classify each byte with the one before
 //! it, and a byte two or three after a three- or four-byte lead must be a
-//! continuation. All-ASCII blocks skip the tables. [`UTF8_DFA`] finishes
-//! the bytes past the last whole block, and finds the exact end of the valid
-//! part in a block that failed.
+//! continuation. All-ASCII blocks skip the tables. The first non-ASCII byte
+//! often identifies a one-byte error without a table lookup. [`UTF8_DFA`]
+//! finishes the scalar tail and locates the exact error in a failed block.
 
 use core::simd::{
 	Simd,
@@ -28,6 +28,9 @@ const BLOCK: usize = 16;
 
 type Block = Simd<u8, BLOCK>;
 
+/// The high bit of every byte in a word.
+const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+
 /// The longest prefix of `bytes` that is well-formed UTF-8.
 ///
 /// Well-formed is RFC 3629's: no overlong forms, surrogates or code points
@@ -42,7 +45,18 @@ type Block = Simd<u8, BLOCK>;
 /// ```
 #[must_use]
 pub fn valid_prefix(bytes: &[u8]) -> &str {
-	prefix::<false>(bytes)
+	valid_run(bytes).0
+}
+
+/// [`valid_prefix`], and the length of the malformed sequence after it: its
+/// maximal subpart (1 to 3 bytes), the part
+/// [`core::str::Utf8Error::error_len`] reports. 0 when `bytes` end there or
+/// in the middle of a character.
+#[inline]
+pub fn valid_run(bytes: &[u8]) -> (&str, usize) {
+	let run = prefix::<false>(bytes);
+	// SAFETY: `prefix` measures well-formed UTF-8.
+	(unsafe { core::str::from_utf8_unchecked(&bytes[..run.valid]) }, run.malformed)
 }
 
 /// [`valid_prefix`] up to the first C0 control or DEL: the text a terminal
@@ -55,14 +69,53 @@ pub fn valid_prefix(bytes: &[u8]) -> &str {
 /// ```
 #[must_use]
 pub fn valid_text_prefix(bytes: &[u8]) -> &str {
-	prefix::<true>(bytes)
+	let run = prefix::<true>(bytes);
+	// SAFETY: `prefix` measures well-formed UTF-8.
+	unsafe { core::str::from_utf8_unchecked(&bytes[..run.valid]) }
 }
 
-/// [`valid_prefix`], or with `TEXT` [`valid_text_prefix`].
+/// How far well-formed UTF-8 runs in a buffer.
+struct Run {
+	/// The length of the well-formed prefix.
+	valid:     usize,
+	/// The length of the malformed sequence after it (a maximal subpart, 1 to
+	/// 3 bytes), or 0 when the buffer ends there or in the middle of a
+	/// character.
+	malformed: usize,
+}
+
+/// [`valid_run`], or with `TEXT` the [`valid_text_prefix`] (whose
+/// `malformed` stops at a control as at the end of the buffer).
 #[inline(always)]
-fn prefix<const TEXT: bool>(bytes: &[u8]) -> &str {
-	// Every character that ends before `at` is well-formed.
-	let mut at = 0;
+fn prefix<const TEXT: bool>(bytes: &[u8]) -> Run {
+	let Some(first) = bytes.first_chunk::<BLOCK>() else {
+		return walk(if TEXT { until_control(bytes) } else { bytes });
+	};
+	if TEXT {
+		return blocks::<true>(bytes, 0);
+	}
+	for (word_index, &word) in first.as_chunks::<8>().0.iter().enumerate() {
+		let high = u64::from_le_bytes(word) & HIGH_BITS;
+		if high != 0 {
+			let at = 8 * word_index + high.trailing_zeros() as usize / 8;
+			// A non-ASCII byte followed by ASCII cannot be part of a
+			// well-formed character. Invalid leads stand alone as well.
+			let invalid_lead = !(0xc2..=0xf4).contains(&first[at]);
+			let bad_next = bytes.get(at + 1).is_some_and(|&b| b & 0xc0 != 0x80);
+			if invalid_lead | bad_next {
+				return Run { valid: at, malformed: 1 };
+			}
+			return blocks::<false>(bytes, at);
+		}
+	}
+	blocks::<false>(bytes, BLOCK)
+}
+
+/// [`prefix`] from `at`, a character boundary that well-formed UTF-8 runs to.
+/// Out of line: the vector registers it saves are only paid for past the
+/// head.
+#[inline(never)]
+fn blocks<const TEXT: bool>(bytes: &[u8], mut at: usize) -> Run {
 	let mut prev = Block::splat(0);
 	// The lanes of the last block that ended in the middle of a character.
 	let mut cut = Block::splat(0);
@@ -104,19 +157,19 @@ fn prefix<const TEXT: bool>(bytes: &[u8]) -> &str {
 		.find(|&i| bytes[i] >= 0xc0)
 		.unwrap_or(at);
 	let rest = &bytes[start..end];
-	let rest = if TEXT {
-		&rest[..rest
-			.iter()
-			.position(|&b| b < 0x20 || b == 0x7f)
-			.unwrap_or(rest.len())]
-	} else {
-		rest
-	};
-	let valid = start + valid_len(rest);
-	// SAFETY: the blocks before `start` passed the checks, which accept
-	// exactly well-formed UTF-8 (the tests compare them with the standard
-	// library), and `valid_len` measured the rest.
-	unsafe { core::str::from_utf8_unchecked(&bytes[..valid]) }
+	let rest = if TEXT { until_control(rest) } else { rest };
+	// The skipped prefix was ASCII, and the blocks before `start` passed
+	// the UTF-8 checks.
+	let run = walk(rest);
+	Run { valid: start + run.valid, ..run }
+}
+
+/// `bytes` up to the first C0 control or DEL.
+fn until_control(bytes: &[u8]) -> &[u8] {
+	&bytes[..bytes
+		.iter()
+		.position(|&b| b < 0x20 || b == 0x7f)
+		.unwrap_or(bytes.len())]
 }
 
 /// One error flag of [`special_cases`]: lead or ASCII followed by a lead
@@ -275,43 +328,41 @@ fn continuations(input: Block, prev: Block) -> Block {
 	(third | fourth) & Block::splat(TWO_CONTS)
 }
 
-/// How many of `bytes` lead with well-formed UTF-8, scalar: [`UTF8_DFA`]
-/// eight bytes at a time over ASCII.
-fn valid_len(bytes: &[u8]) -> usize {
-	const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
-	// The state is a bit offset into the rows of `UTF8_DFA`; a shift only
-	// reads its low six bits, so the bits above them are never cleared.
-	let mut state = 0u64;
-	let (chunks, remainder) = bytes.as_chunks::<8>();
-	let mut rejected = false;
-	for chunk in chunks {
-		if state & 63 == UTF8_ACCEPT && u64::from_ne_bytes(*chunk) & HIGH == 0 {
+/// The [`Run`] of `bytes` by [`UTF8_DFA`], skipping ASCII eight bytes at a
+/// time.
+#[inline]
+fn walk(bytes: &[u8]) -> Run {
+	let mut i = 0;
+	// `i` is a character boundary at the top of each pass.
+	while i < bytes.len() {
+		if let Some(chunk) = bytes[i..].first_chunk::<8>() {
+			// Little-endian, the lowest set bit is the first non-ASCII byte.
+			let ascii = (u64::from_le_bytes(*chunk) & HIGH_BITS).trailing_zeros() as usize / 8;
+			i += ascii;
+			if ascii == 8 {
+				continue;
+			}
+		} else if bytes[i] < 0x80 {
+			i += 1;
 			continue;
 		}
-		for &byte in chunk {
+		let start = i;
+		let mut state = UTF8_ACCEPT;
+		loop {
+			let Some(&byte) = bytes.get(i) else {
+				return Run { valid: start, malformed: 0 };
+			};
 			state = UTF8_DFA[usize::from(byte)].wrapping_shr(state as u32);
-		}
-		if state & 63 == UTF8_REJECT {
-			rejected = true;
-			break;
-		}
-	}
-	if !rejected {
-		for &byte in remainder {
-			state = UTF8_DFA[usize::from(byte)].wrapping_shr(state as u32);
+			i += 1;
+			match state & 63 {
+				UTF8_ACCEPT => break,
+				// Retry the rejecting byte unless it was the lead itself.
+				UTF8_REJECT => return Run { valid: start, malformed: (i - 1 - start).max(1) },
+				_ => {},
+			}
 		}
 	}
-	match state & 63 {
-		UTF8_ACCEPT => bytes.len(),
-		// The standard library finds where the error is.
-		UTF8_REJECT => core::str::from_utf8(bytes).map_or_else(|error| error.valid_up_to(), str::len),
-		// Valid but for a character the bytes end in the middle of: it starts
-		// at the last byte that is not a continuation byte.
-		_ => bytes
-			.iter()
-			.rposition(|&byte| byte & 0xc0 != 0x80)
-			.unwrap_or_default(),
-	}
+	Run { valid: bytes.len(), malformed: 0 }
 }
 
 /// [`UTF8_DFA`]'s accepting state: between characters.

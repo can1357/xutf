@@ -1,9 +1,10 @@
 //! Focused x86-64 kernels for operations portable SIMD cannot lower well.
 //!
-//! The generic conversion ladders stay in [`crate::native`] and
-//! [`crate::kernel`]. This module only contains the AVX-512 VBMI2 compactor
-//! used for heterogeneous UTF-8 blocks; without it those blocks fall through
-//! to a branch-heavy 12-byte table loop.
+//! AVX-512 kernels compact variable-width blocks into UTF-8 bytes or decoded
+//! code units. The UTF-16 encoder validates adjacent surrogate masks across
+//! blocks; the strict UTF-32 encoder rejects non-scalars before storing.
+//! Short buffers, rejected blocks and CPUs without VBMI2 fall through to
+//! [`crate::native`] and [`crate::kernel`].
 
 use core::{
 	arch::x86_64::*,
@@ -22,8 +23,6 @@ const fn byte_indexes() -> [u8; 64] {
 }
 
 const BYTE_INDEXES: [u8; 64] = byte_indexes();
-const COMPRESS_TWO: u64 = 0x3333_3333_3333_3333;
-const COMPRESS_THREE: u64 = 0x7777_7777_7777_7777;
 static AVAILABLE: AtomicU8 = AtomicU8::new(0);
 
 /// Reports whether the AVX-512 VBMI2/BMI2 compaction kernels can run.
@@ -92,11 +91,6 @@ fn low_mask16(count: usize) -> u16 {
 	} else {
 		(1_u16 << count) - 1
 	}
-}
-
-#[inline(always)]
-fn mask16(mask: u64, shift: u32) -> u16 {
-	u16::try_from((mask >> shift) & u64::from(u16::MAX)).unwrap()
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
@@ -342,59 +336,6 @@ unsafe fn block_to_utf32(
 	Some((consumed, written))
 }
 
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-unsafe fn pack_two_u32(input: __m512i) -> __m512i {
-	let lead = _mm512_or_si512(_mm512_srli_epi32::<6>(input), _mm512_set1_epi32(0x0000_00c0));
-	let tail = _mm512_slli_epi32::<8>(_mm512_or_si512(
-		_mm512_and_si512(input, _mm512_set1_epi32(0x0000_003f)),
-		_mm512_set1_epi32(0x0000_0080),
-	));
-	_mm512_or_si512(lead, tail)
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-unsafe fn pack_three_u32(input: __m512i) -> __m512i {
-	let lead = _mm512_or_si512(_mm512_srli_epi32::<12>(input), _mm512_set1_epi32(0x0000_00e0));
-	let middle = _mm512_slli_epi32::<8>(_mm512_or_si512(
-		_mm512_and_si512(_mm512_srli_epi32::<6>(input), _mm512_set1_epi32(0x0000_003f)),
-		_mm512_set1_epi32(0x0000_0080),
-	));
-	let tail = _mm512_slli_epi32::<16>(_mm512_or_si512(
-		_mm512_and_si512(input, _mm512_set1_epi32(0x0000_003f)),
-		_mm512_set1_epi32(0x0000_0080),
-	));
-	_mm512_or_si512(_mm512_or_si512(lead, middle), tail)
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-unsafe fn pack_four_u32(input: __m512i) -> __m512i {
-	let lead = _mm512_or_si512(
-		_mm512_and_si512(_mm512_srli_epi32::<18>(input), _mm512_set1_epi32(0x0000_0007)),
-		_mm512_set1_epi32(0x0000_00f0),
-	);
-	let second = _mm512_slli_epi32::<8>(_mm512_or_si512(
-		_mm512_and_si512(_mm512_srli_epi32::<12>(input), _mm512_set1_epi32(0x0000_003f)),
-		_mm512_set1_epi32(0x0000_0080),
-	));
-	let third = _mm512_slli_epi32::<16>(_mm512_or_si512(
-		_mm512_and_si512(_mm512_srli_epi32::<6>(input), _mm512_set1_epi32(0x0000_003f)),
-		_mm512_set1_epi32(0x0000_0080),
-	));
-	let tail = _mm512_slli_epi32::<24>(_mm512_or_si512(
-		_mm512_and_si512(input, _mm512_set1_epi32(0x0000_003f)),
-		_mm512_set1_epi32(0x0000_0080),
-	));
-	_mm512_or_si512(_mm512_or_si512(lead, second), _mm512_or_si512(third, tail))
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-unsafe fn pack_mixed_bmp_u32(input: __m512i, ascii: u16, two: u16) -> __m512i {
-	let groups = _mm512_multishift_epi64_epi8(_mm512_set1_epi64(0x2026_2c32_0006_0c12), input);
-	let tags =
-		_mm512_mask_mov_epi32(_mm512_set1_epi32(-0x7f7f_2000), two, _mm512_set1_epi32(-0x7f40_0000));
-	let packed = _mm512_ternarylogic_epi32::<0xea>(groups, _mm512_set1_epi32(0x3f3f_3f3f), tags);
-	_mm512_mask_slli_epi32::<24>(packed, ascii, input)
-}
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
 unsafe fn encode_utf16_one_two(input: __m512i, ascii: u32, dst: *mut u8) -> usize {
 	let bits = _mm512_ternarylogic_epi32::<0xa8>(
@@ -404,142 +345,118 @@ unsafe fn encode_utf16_one_two(input: __m512i, ascii: u32, dst: *mut u8) -> usiz
 	);
 	let packed = _mm512_mask_add_epi16(input, !ascii, bits, _mm512_set1_epi16(-32_576));
 	let output = 0x5555_5555_5555_5555 | _pdep_u64(u64::from(!ascii), 0xaaaa_aaaa_aaaa_aaaa);
-	// SAFETY: the output mask selects at most 64 bytes.
-	unsafe { _mm512_mask_compressstoreu_epi8(dst.cast(), output, packed) };
-	output.count_ones() as usize
+	// SAFETY: callers reserve the full 64-byte scratch store.
+	unsafe { _mm512_storeu_si512(dst.cast(), _mm512_maskz_compress_epi8(output, packed)) };
+	64 - ascii.count_ones() as usize
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn encode_utf32_one_two(input: __m512i, ascii: u16, dst: *mut u8) -> usize {
-	if ascii == u16::MAX {
-		// SAFETY: narrowing writes exactly sixteen ASCII bytes.
-		unsafe { _mm_storeu_si128(dst.cast(), _mm512_cvtepi32_epi8(input)) };
-		return 16;
+unsafe fn encode_utf32_one_two(a: __m512i, b: __m512i, dst: *mut u8) -> usize {
+	// Take the low word from each dword across both vectors, in source order.
+	let low_words = _mm512_set_epi64(
+		0x003e_003c_003a_0038,
+		0x0036_0034_0032_0030,
+		0x002e_002c_002a_0028,
+		0x0026_0024_0022_0020,
+		0x001e_001c_001a_0018,
+		0x0016_0014_0012_0010,
+		0x000e_000c_000a_0008,
+		0x0006_0004_0002_0000,
+	);
+	let input = _mm512_permutex2var_epi16(a, low_words, b);
+	let ascii = _mm512_cmplt_epu16_mask(input, _mm512_set1_epi16(0x80));
+	// SAFETY: every input is in range and the caller reserves 64 bytes.
+	unsafe { encode_utf16_one_two(input, ascii, dst) }
+}
+
+/// Dword lanes containing a unit and its predecessor, with the predecessor
+/// in the low word for `pmaddwd`.
+const fn pair_indexes(first: u16) -> [u16; 32] {
+	let mut indexes = [0; 32];
+	let mut i = 0;
+	while i < 32 {
+		indexes[i] = first + (i as u16).div_ceil(2);
+		i += 1;
 	}
-	// SAFETY: the range check guarantees every non-ASCII lane uses two bytes.
-	let packed = _mm512_mask_blend_epi32(ascii, unsafe { pack_two_u32(input) }, input);
-	let lanes = 0x1111_1111_1111_1111;
-	let output = lanes | (_pdep_u64(u64::from(!ascii), lanes) << 1);
-	// SAFETY: the output mask selects at most 32 bytes.
-	unsafe { _mm512_mask_compressstoreu_epi8(dst.cast(), output, packed) };
-	output.count_ones() as usize
+	indexes
+}
+
+// High six bits classify UTF-16 into two- and three-byte BMP scalars,
+// skipped high surrogates, and four-byte scalars completed by low surrogates.
+// ASCII is the sole exception in class zero.
+const UTF16_WIDTH: [u8; 64] = {
+	let mut widths = [3; 64];
+	widths[0] = 2;
+	widths[1] = 2;
+	widths[0xd800 >> 10] = 0;
+	widths[0xdc00 >> 10] = 4;
+	widths
+};
+
+/// Writes one half of a validated UTF-16 block, emitting pairs at their low
+/// surrogate. The table gives a skipped high surrogate no output slots.
+#[inline]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+unsafe fn encode_pair_half(words: __m512i, low: u16, dst: *mut u8) -> usize {
+	let unit = _mm512_srli_epi32::<16>(words);
+	// pmaddwd reads the pair as signed shorts: undo the signed surrogate
+	// bases while adding 0x10000 to the two payloads.
+	let pair = _mm512_madd_epi16(words, _mm512_set1_epi32(0x0001_0400));
+	// SAFETY: the lookup table occupies exactly one vector.
+	let classes = unsafe { _mm512_loadu_si512(UTF16_WIDTH.as_ptr().cast()) };
+	let width = _mm512_permutexvar_epi8(_mm512_srli_epi32::<10>(unit), classes);
+	let templates =
+		_mm512_setr_epi32(0, i32::MIN, TAG_TWO, TAG_THREE, TAG_FOUR, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+	let tags = _mm512_permutexvar_epi32(width, templates);
+	let cp =
+		_mm512_mask_add_epi32(unit, low, pair, _mm512_set1_epi32(0x10000 + 0x2800 * 1024 + 0x2400));
+	let ascii = _mm512_cmplt_epu32_mask(unit, _mm512_set1_epi32(0x80));
+	let tags = _mm512_mask_mov_epi32(tags, ascii, _mm512_set1_epi32(i32::MIN));
+	// SAFETY: the caller provides 64 bytes of scratch for this half.
+	unsafe { store_tagged(cp, tags, ascii, dst) }
+}
+
+const TAG_TWO: i32 = 0x80c0_0000u32 as i32;
+const TAG_THREE: i32 = 0x8080_e000u32 as i32;
+const TAG_FOUR: i32 = 0x8080_80f0u32 as i32;
+
+/// Extracts six-bit payloads from each code point, right-aligned in a
+/// dword. Tag sign bits select the live slots (including ASCII NUL).
+#[inline]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+unsafe fn store_tagged(input: __m512i, tags: __m512i, ascii: u16, dst: *mut u8) -> usize {
+	let groups = _mm512_multishift_epi64_epi8(_mm512_set1_epi64(0x2026_2c32_0006_0c12), input);
+	// The four-byte lead uses only three bits, even for permissive UTF-32.
+	let packed = _mm512_ternarylogic_epi32::<0xea>(groups, _mm512_set1_epi32(0x3f3f_3f07), tags);
+	let packed = _mm512_mask_slli_epi32::<24>(packed, ascii, input);
+	let keep = _mm512_movepi8_mask(tags);
+	// SAFETY: the caller reserves one full vector, including scratch bytes.
+	unsafe { _mm512_storeu_si512(dst.cast(), _mm512_maskz_compress_epi8(keep, packed)) };
+	keep.count_ones() as usize
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn encode_utf32_bmp(input: __m512i, ascii: u16, two: u16, dst: *mut u8) -> usize {
-	// SAFETY: the range check guarantees every lane uses at most three bytes.
-	let packed = _mm512_mask_blend_epi32(two, unsafe { pack_three_u32(input) }, unsafe {
-		pack_two_u32(input)
-	});
-	let packed = _mm512_mask_blend_epi32(ascii, packed, input);
-	let lanes = 0x1111_1111_1111_1111;
-	let output =
-		lanes | (_pdep_u64(u64::from(!ascii), lanes) << 1) | (_pdep_u64(u64::from(!two), lanes) << 2);
-	// SAFETY: the output mask selects at most 48 bytes.
-	unsafe { _mm512_mask_compressstoreu_epi8(dst.cast(), output, packed) };
-	output.count_ones() as usize
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn mixed_utf16_to_utf8(src: *const u16, dst: *mut u8) -> Option<usize> {
-	// SAFETY: the public wrapper guarantees 32 readable UTF-16 units.
-	let input = unsafe { load_u16x32(src) };
-	let surrogate = _mm512_cmpgt_epu16_mask(input, _mm512_set1_epi16(-10241))
-		& _mm512_cmplt_epu16_mask(input, _mm512_set1_epi16(-8192));
-	if surrogate != 0 {
-		return None;
-	}
-	let ascii = _mm512_cmplt_epu16_mask(input, _mm512_set1_epi16(0x0080));
-	let two = _mm512_cmplt_epu16_mask(input, _mm512_set1_epi16(0x0800));
-	if ascii == u32::MAX {
-		// SAFETY: narrowing writes exactly 32 ASCII bytes.
-		unsafe { _mm256_storeu_si256(dst.cast(), _mm512_cvtepi16_epi8(input)) };
-		return Some(32);
-	}
-	if two == u32::MAX {
-		// SAFETY: the range mask proves every lane uses one or two bytes.
-		return Some(unsafe { encode_utf16_one_two(input, ascii, dst) });
-	}
-	let first = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(input));
-	let high = _mm512_shuffle_i32x4::<0x4e>(input, input);
-	let second = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(high));
-	let first_ascii = mask16(u64::from(ascii), 0);
-	let first_two = mask16(u64::from(two), 0);
-	let second_ascii = mask16(u64::from(ascii), 16);
-	let second_two = mask16(u64::from(two), 16);
-	let first_ascii_bytes = _pdep_u64(u64::from(!first_ascii), 0x1111_1111_1111_1111);
-	let first_two_bytes = _pdep_u64(u64::from(!first_two), 0x1111_1111_1111_1111);
-	let second_ascii_bytes = _pdep_u64(u64::from(!second_ascii), 0x1111_1111_1111_1111);
-	let second_two_bytes = _pdep_u64(u64::from(!second_two), 0x1111_1111_1111_1111);
-	let first_mask = 0x8888_8888_8888_8888 | (first_ascii_bytes << 2) | (first_two_bytes << 1);
-	let second_mask = 0x8888_8888_8888_8888 | (second_ascii_bytes << 2) | (second_two_bytes << 1);
-	let first_written = first_mask.count_ones() as usize;
-	let second_written = second_mask.count_ones() as usize;
-	// SAFETY: both stores remain inside the caller's 96-byte scratch block.
-	unsafe {
-		_mm512_mask_compressstoreu_epi8(
-			dst.cast(),
-			first_mask,
-			pack_mixed_bmp_u32(first, first_ascii, first_two),
-		);
-		_mm512_mask_compressstoreu_epi8(
-			dst.add(first_written).cast(),
-			second_mask,
-			pack_mixed_bmp_u32(second, second_ascii, second_two),
-		);
-	}
-	Some(first_written + second_written)
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn mixed_utf32_to_utf8(src: *const u32, dst: *mut u8) -> Option<usize> {
-	// SAFETY: the public wrapper guarantees 16 readable UTF-32 units.
+unsafe fn mixed_utf32_to_utf8<const STRICT: bool>(src: *const u32, dst: *mut u8) -> Option<usize> {
+	// SAFETY: the caller reserves sixteen input units and 64 output bytes.
 	let input = unsafe { load_u32x16(src) };
-	let ascii = _mm512_cmplt_epu32_mask(input, _mm512_set1_epi32(0x0000_0080));
-	let two = _mm512_cmplt_epu32_mask(input, _mm512_set1_epi32(0x0000_0800));
-	let three = _mm512_cmplt_epu32_mask(input, _mm512_set1_epi32(0x0001_0000));
-	if ascii == u16::MAX {
-		// SAFETY: narrowing writes exactly sixteen ASCII bytes.
-		unsafe { _mm_storeu_si128(dst.cast(), _mm512_cvtepi32_epi8(input)) };
-		return Some(16);
-	}
-	if two == u16::MAX {
-		// SAFETY: the range mask proves every lane uses one or two bytes.
-		return Some(unsafe { encode_utf32_one_two(input, ascii, dst) });
-	}
-	if two == 0 && three == u16::MAX {
-		// SAFETY: compression writes exactly three bytes per input unit.
-		unsafe {
-			_mm512_mask_compressstoreu_epi8(dst.cast(), COMPRESS_THREE, pack_three_u32(input));
+	if STRICT {
+		let from_surrogates = _mm512_sub_epi32(input, _mm512_set1_epi32(0xd800));
+		let invalid = _mm512_cmplt_epu32_mask(from_surrogates, _mm512_set1_epi32(0x800))
+			| _mm512_cmpgt_epu32_mask(input, _mm512_set1_epi32(0x10ffff));
+		if invalid != 0 {
+			return None;
 		}
-		return Some(48);
 	}
-	if three == u16::MAX {
-		// SAFETY: the range mask proves every lane uses at most three bytes.
-		return Some(unsafe { encode_utf32_bmp(input, ascii, two, dst) });
-	}
-	if three == 0 {
-		// SAFETY: every lane owns one four-byte output word.
-		unsafe { _mm512_storeu_si512(dst.cast(), pack_four_u32(input)) };
-		return Some(64);
-	}
-	let one = _mm512_and_si512(input, _mm512_set1_epi32(0x0000_007f));
-	// SAFETY: the final masks discard values outside each selected range.
-	let two_byte = unsafe { pack_two_u32(input) };
-	let three_byte = unsafe { pack_three_u32(input) };
-	let four_byte = unsafe { pack_four_u32(input) };
-	let packed = _mm512_mask_blend_epi32(three, four_byte, three_byte);
-	let packed = _mm512_mask_blend_epi32(two, packed, two_byte);
-	let packed = _mm512_mask_blend_epi32(ascii, packed, one);
-	let lanes = 0x1111_1111_1111_1111;
-	let output = lanes
-		| (_pdep_u64(u64::from(!ascii), lanes) << 1)
-		| (_pdep_u64(u64::from(!two), lanes) << 2)
-		| (_pdep_u64(u64::from(!three), lanes) << 3);
-	let written = output.count_ones() as usize;
-	// SAFETY: the output mask selects at most 64 bytes.
-	unsafe { _mm512_mask_compressstoreu_epi8(dst.cast(), output, packed) };
-	Some(written)
+	let ascii = _mm512_cmplt_epu32_mask(input, _mm512_set1_epi32(0x80));
+	let two = _mm512_cmplt_epu32_mask(input, _mm512_set1_epi32(0x800));
+	let three = _mm512_cmplt_epu32_mask(input, _mm512_set1_epi32(0x10000));
+
+	let tags =
+		_mm512_mask_mov_epi32(_mm512_set1_epi32(TAG_FOUR), three, _mm512_set1_epi32(TAG_THREE));
+	let tags = _mm512_mask_mov_epi32(tags, two, _mm512_set1_epi32(TAG_TWO));
+	let tags = _mm512_mask_mov_epi32(tags, ascii, _mm512_set1_epi32(i32::MIN));
+	// SAFETY: the caller reserves a full output vector.
+	Some(unsafe { store_tagged(input, tags, ascii, dst) })
 }
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
 unsafe fn encode_utf16_prefix(
@@ -585,20 +502,42 @@ unsafe fn encode_utf16_prefix(
 		consumed += 64;
 		written += first_written + second_written;
 	}
-	while len - consumed >= 32 && dst_len - written >= 96 {
-		// SAFETY: the loop bounds cover one source block and its maximum output.
-		let Some(block) = (unsafe { mixed_utf16_to_utf8(src.add(consumed), dst.add(written)) })
-		else {
+	let mut previous = _mm512_setzero_si512();
+	let mut pending = 0;
+	// The first half emits at most 49 bytes (a low surrogate in lane 0).
+	// The second half can then write one full 64-byte scratch vector.
+	while len - consumed >= 32 && dst_len - written >= 113 {
+		// SAFETY: the loop bounds cover the source and both scratch stores.
+		let input = unsafe { load_u16x32(src.add(consumed)) };
+		let kind = _mm512_and_si512(input, _mm512_set1_epi16(0xfc00u16 as i16));
+		let high = _mm512_cmpeq_epi16_mask(kind, _mm512_set1_epi16(0xd800u16 as i16));
+		let low = _mm512_cmpeq_epi16_mask(kind, _mm512_set1_epi16(0xdc00u16 as i16));
+		if low != (high << 1) | pending {
 			break;
-		};
+		}
+		// Emit pairs at the low surrogate, not the high. A leading low
+		// gets its high from the previous register. Input loads always
+		// advance 32 units, independent of the distribution of pairs.
+		// SAFETY: each index vector spans 64 bytes; the loop reserves
+		// 49 + 64 bytes for the two scratch stores.
+		unsafe {
+			let first = _mm512_loadu_si512(const { pair_indexes(31) }.as_ptr().cast());
+			let second = _mm512_loadu_si512(const { pair_indexes(15) }.as_ptr().cast());
+			let a = _mm512_permutex2var_epi16(previous, first, input);
+			let b = _mm512_permutexvar_epi16(second, input);
+			written += encode_pair_half(a, low as u16, dst.add(written));
+			written += encode_pair_half(b, (low >> 16) as u16, dst.add(written));
+		}
+		previous = input;
+		pending = high >> 31;
 		consumed += 32;
-		written += block;
 	}
-	(consumed, written)
+	// A trailing high owns no output yet; retry it in the fallback.
+	(consumed - pending as usize, written)
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn encode_utf32_prefix(
+unsafe fn encode_utf32_prefix<const STRICT: bool>(
 	src: *const u32,
 	len: usize,
 	dst: *mut u8,
@@ -635,23 +574,17 @@ unsafe fn encode_utf32_prefix(
 		if _mm512_cmplt_epu32_mask(combined, _mm512_set1_epi32(0x0800)) != u16::MAX {
 			break;
 		}
-		let ascii = [
-			_mm512_cmplt_epu32_mask(a, _mm512_set1_epi32(0x0080)),
-			_mm512_cmplt_epu32_mask(b, _mm512_set1_epi32(0x0080)),
-			_mm512_cmplt_epu32_mask(c, _mm512_set1_epi32(0x0080)),
-			_mm512_cmplt_epu32_mask(d, _mm512_set1_epi32(0x0080)),
-		];
-		// SAFETY: the combined range check covers every block.
-		let wa = unsafe { encode_utf32_one_two(a, ascii[0], dst.add(written)) };
-		let wb = unsafe { encode_utf32_one_two(b, ascii[1], dst.add(written + wa)) };
-		let wc = unsafe { encode_utf32_one_two(c, ascii[2], dst.add(written + wa + wb)) };
-		let wd = unsafe { encode_utf32_one_two(d, ascii[3], dst.add(written + wa + wb + wc)) };
+		// SAFETY: all 64 inputs are below 0x800 and both worst-case
+		// 64-byte stores fit in the reserved 128 output bytes.
+		let wa = unsafe { encode_utf32_one_two(a, b, dst.add(written)) };
+		let wb = unsafe { encode_utf32_one_two(c, d, dst.add(written + wa)) };
 		consumed += 64;
-		written += wa + wb + wc + wd;
+		written += wa + wb;
 	}
 	while len - consumed >= 16 && dst_len - written >= 64 {
 		// SAFETY: the loop bounds cover one source block and its maximum output.
-		let Some(block) = (unsafe { mixed_utf32_to_utf8(src.add(consumed), dst.add(written)) })
+		let Some(block) =
+			(unsafe { mixed_utf32_to_utf8::<STRICT>(src.add(consumed), dst.add(written)) })
 		else {
 			break;
 		};
@@ -807,7 +740,7 @@ pub(crate) unsafe fn utf8_mixed_prefix_to_utf32(
 	}
 }
 
-/// Encodes a maximal non-surrogate UTF-16 prefix with one AVX-512 dispatch.
+/// Encodes a well-formed UTF-16 prefix with one AVX-512 dispatch.
 #[inline(always)]
 pub(crate) unsafe fn utf16_to_utf8_prefix(
 	src: *const u16,
@@ -825,7 +758,7 @@ pub(crate) unsafe fn utf16_to_utf8_prefix(
 
 /// Encodes a maximal in-range UTF-32 prefix with one AVX-512 dispatch.
 #[inline(always)]
-pub(crate) unsafe fn utf32_to_utf8_prefix(
+pub(crate) unsafe fn utf32_to_utf8_prefix<const STRICT: bool>(
 	src: *const u32,
 	len: usize,
 	dst: *mut u8,
@@ -833,29 +766,7 @@ pub(crate) unsafe fn utf32_to_utf8_prefix(
 ) -> Option<(usize, usize)> {
 	if available() {
 		// SAFETY: runtime detection proved every enabled feature.
-		Some(unsafe { encode_utf32_prefix(src, len, dst, dst_len) })
-	} else {
-		None
-	}
-}
-
-/// Encodes one heterogeneous non-surrogate UTF-16 block with byte compaction.
-#[inline(always)]
-pub(crate) unsafe fn utf16_mixed_32_to_utf8(src: *const u16, dst: *mut u8) -> Option<usize> {
-	if available() {
-		// SAFETY: runtime detection proved every enabled feature.
-		unsafe { mixed_utf16_to_utf8(src, dst) }
-	} else {
-		None
-	}
-}
-
-/// Encodes one heterogeneous UTF-32 block with byte compaction.
-#[inline(always)]
-pub(crate) unsafe fn utf32_mixed_16_to_utf8(src: *const u32, dst: *mut u8) -> Option<usize> {
-	if available() {
-		// SAFETY: runtime detection proved every enabled feature.
-		unsafe { mixed_utf32_to_utf8(src, dst) }
+		Some(unsafe { encode_utf32_prefix::<STRICT>(src, len, dst, dst_len) })
 	} else {
 		None
 	}

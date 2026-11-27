@@ -254,6 +254,41 @@ fn transcode_utf16_mixed_block_covers_both_mask_halves() {
 }
 
 #[test]
+fn transcode_utf16_surrogate_windows_match_the_scalar_codec() {
+	// Pairs among every width, cut by and straddling the 8- and 16-unit
+	// windows, with lone surrogates of both halves: well-paired windows take
+	// the vector path, the rest the permissive scalar decoder.
+	let picks = [0x41, 0xe9, 0x416, 0x65e5, 0xffff, 0xd83d, 0xde00, 0xd800, 0xdfff];
+	let mut seed = 0x2545_f491_4f6c_dd1du64;
+	let mut next = |bound: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed % bound as u64) as usize
+	};
+	for round in 0..2000 {
+		let len = 16 + next(80);
+		let lone = round % 4 == 0;
+		let mut units = Vec::with_capacity(len + 1);
+		while units.len() < len {
+			match picks[next(picks.len())] {
+				// Mostly whole pairs; a lone half only in some rounds.
+				0xd83d | 0xde00 if !lone => units.extend([0xd83d, 0xde00 + next(0x100) as u16]),
+				0xd800 | 0xdfff if !lone => units.push(0x20),
+				unit => units.push(unit),
+			}
+		}
+		let mut want = Vec::new();
+		let mut buf = [0u8; 4];
+		for cp in codepoints::<Utf16>(&units) {
+			let n = Utf8::encode(cp, &mut buf);
+			want.extend_from_slice(&buf[..n]);
+		}
+		assert_eq!(transcode::<Utf16, Utf8>(&units), want, "{units:04x?}");
+	}
+}
+
+#[test]
 fn transcode_foreign_endianness_roundtrips() {
 	for s in CORPUS {
 		let be16 = swap16(&utf16(s));

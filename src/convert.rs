@@ -127,7 +127,7 @@ pub fn transcode_into<F: Encoding, T: Encoding>(
 	}
 
 	if case == AsciiCase::Preserve
-		&& let Some(result) = crate::native::transcode::<F, T>(src, dst)
+		&& let Some(result) = crate::native::transcode::<F, T, false>(src, dst)
 	{
 		return result;
 	}

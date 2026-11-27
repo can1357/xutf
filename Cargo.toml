@@ -37,6 +37,7 @@ unicode-width = "0.2"
 unicode-properties = "0.1"
 unicode-script = "0.5"
 utf8-chars = "3"
+utf-8 = "0.7.6"
 
 [lib]
 bench = false
@@ -95,6 +96,14 @@ harness = false
 
 [[bench]]
 name = "find"
+harness = false
+
+[[bench]]
+name = "decode"
+harness = false
+
+[[bench]]
+name = "encode"
 harness = false
 
 

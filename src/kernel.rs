@@ -5,7 +5,7 @@
 //! target.
 
 use core::simd::{
-	Select, Simd, ToBytes,
+	Mask, Select, Simd, ToBytes,
 	cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd},
 	num::SimdUint,
 	simd_swizzle,
@@ -188,20 +188,74 @@ fn sum_u16x8(value: Simd<u16, 8>) -> u32 {
 	u32::from(value.reduce_sum())
 }
 
+/// The `[ascii, cont]` and `[lead3, lead2/mid]` byte pairs of the zip groups
+/// [`pack_zip_groups`] compacts, for eight BMP non-surrogate UTF-16 units.
+#[inline(always)]
+fn zip_halves(v: Simd<u16, 8>) -> (Simd<u16, 8>, Simd<u16, 8>) {
+	let t2 = (v & Simd::splat(0x7f)) | ((v & Simd::splat(0x3f)) << 8) | Simd::splat(0x8000);
+	let s3 = (v >> 12) | ((v & Simd::splat(0x0fc0)) << 2) | Simd::splat(0xc0e0);
+	let s4 = s3
+		^ v.simd_le(Simd::splat(0x07ff))
+			.select(Simd::splat(0), Simd::splat(0x4000));
+	(t2, s4)
+}
+
 /// Packs eight BMP non-surrogate UTF-16 units into two compact UTF-8 halves.
 #[inline(always)]
 pub fn pack_utf16_1_2_3(v: Simd<u16, 8>) -> (Simd<u8, 16>, usize, Simd<u8, 16>, usize) {
-	let t2 = (v & Simd::splat(0x7f)) | ((v & Simd::splat(0x3f)) << 8) | Simd::splat(0x8000);
-	let one_or_two = v.simd_le(Simd::splat(0x07ff));
-	let s3 = (v >> 12) | ((v & Simd::splat(0x0fc0)) << 2) | Simd::splat(0xc0e0);
-	let s4 = s3 ^ one_or_two.select(Simd::splat(0), Simd::splat(0x4000));
+	let (t2, s4) = zip_halves(v);
+	pack_zip_groups(t2, s4, v.simd_le(Simd::splat(0x7f)), v.simd_le(Simd::splat(0x07ff)))
+}
+
+/// [`pack_utf16_1_2_3`] for paired surrogates mixed with BMP units. `prev`
+/// holds each lane's preceding unit, including a partner in the prior block.
+#[inline(always)]
+pub fn pack_utf16_pairs(
+	v: Simd<u16, 8>,
+	prev: Simd<u16, 8>,
+) -> (Simd<u8, 16>, usize, Simd<u8, 16>, usize) {
+	let kind = v & Simd::splat(0xfc00);
+	let high = kind.simd_eq(Simd::splat(0xd800));
+	let low = kind.simd_eq(Simd::splat(0xdc00));
+	let (t2, s4) = zip_halves(v);
+	// A pair encodes `u << 10 | (low & 0x3ff)`, `u = (high & 0x3ff) + 0x40`:
+	// the high half writes `F0 | u >> 8` and `80 | (u >> 2 & 3f)`, the low half
+	// `80 | (u & 3) << 4 | (low >> 6 & f)` and `80 | (low & 3f)`; `u & 3` is the
+	// high half's low two bits. A two-byte lane takes its bytes from the high
+	// bytes of `s4`, then `t2` (which already holds the low half's second).
+	let u = (v & Simd::splat(0x3ff)) + Simd::splat(0x40);
+	let t2 = high.select(((u << 6) & Simd::splat(0x3f00)) | Simd::splat(0x8000), t2);
+	let s4 = high.select(
+		(u & Simd::splat(0x0700)) | Simd::splat(0xf000),
+		low.select(
+			((prev & Simd::splat(3)) << 12) | ((v << 2) & Simd::splat(0x0f00)) | Simd::splat(0x8000),
+			s4,
+		),
+	);
+	pack_zip_groups(
+		t2,
+		s4,
+		v.simd_le(Simd::splat(0x7f)),
+		v.simd_le(Simd::splat(0x07ff)) | high | low,
+	)
+}
+
+/// Compacts the four-byte zip groups `[ascii, cont, lead3, lead2/mid]` of
+/// eight lanes, interleaved from `t2` and `s4`, into two UTF-8 halves: one
+/// byte from `one` lanes, two from the other `one_or_two` lanes, else three.
+#[inline(always)]
+fn pack_zip_groups(
+	t2: Simd<u16, 8>,
+	s4: Simd<u16, 8>,
+	one: Mask<i16, 8>,
+	one_or_two: Mask<i16, 8>,
+) -> (Simd<u8, 16>, usize, Simd<u8, 16>, usize) {
 	let z0: Simd<u16, 8> = simd_swizzle!(t2, s4, [0, 8, 1, 9, 2, 10, 3, 11]);
 	let z1: Simd<u16, 8> = simd_swizzle!(t2, s4, [4, 12, 5, 13, 6, 14, 7, 15]);
 	const ONE_W: Simd<u16, 8> =
 		Simd::from_array([0x0001, 0x0004, 0x0010, 0x0040, 0x0100, 0x0400, 0x1000, 0x4000]);
 	const TWO_W: Simd<u16, 8> =
 		Simd::from_array([0x0002, 0x0008, 0x0020, 0x0080, 0x0200, 0x0800, 0x2000, 0x8000]);
-	let one = v.simd_le(Simd::splat(0x7f));
 	let mask =
 		sum_u16x8(one.select(ONE_W, Simd::splat(0)) | one_or_two.select(TWO_W, Simd::splat(0)))
 			as usize;
@@ -262,7 +316,7 @@ pub fn decode_utf8_3x4(input: Simd<u8, 16>) -> Simd<u16, 4> {
 /// generic `to_bitmask` extracts lanes one by one).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) fn bitmask64(
+pub fn bitmask64(
 	m0: core::arch::aarch64::uint8x16_t,
 	m1: core::arch::aarch64::uint8x16_t,
 	m2: core::arch::aarch64::uint8x16_t,
@@ -1050,39 +1104,6 @@ pub unsafe fn utf16_4x16_to_utf8(src: *const u16, dst: *mut u8) -> bool {
 	true
 }
 
-/// Converts a heterogeneous non-surrogate UTF-16 block to UTF-8.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) unsafe fn utf16_mixed_32_to_utf8(src: *const u16, dst: *mut u8) -> Option<usize> {
-	#[cfg(target_arch = "x86_64")]
-	// SAFETY: callers guarantee the fixed source and destination bounds.
-	if let Some(written) = unsafe { crate::x86::utf16_mixed_32_to_utf8(src, dst) } {
-		return Some(written);
-	}
-	// SAFETY: callers guarantee 32 readable units and 96 writable bytes.
-	let (a, b, c, d) = unsafe {
-		(load_u16x8(src), load_u16x8(src.add(8)), load_u16x8(src.add(16)), load_u16x8(src.add(24)))
-	};
-	let surrogate = |value: Simd<u16, 8>| (value & Simd::splat(0xf800)).simd_eq(Simd::splat(0xd800));
-	if (surrogate(a) | surrogate(b) | surrogate(c) | surrogate(d)).any() {
-		return None;
-	}
-	let min = a.simd_min(b).simd_min(c.simd_min(d)).reduce_min();
-	let max = a.simd_max(b).simd_max(c.simd_max(d)).reduce_max();
-	if max <= 0x7f || (min > 0x7f && max <= 0x07ff) || min > 0x07ff {
-		return None;
-	}
-	// SAFETY: each helper writes at most 32 bytes inside the 96-byte scratch
-	// area.
-	unsafe {
-		let mut written = utf16_3_to_utf8(a, dst);
-		written += utf16_3_to_utf8(b, dst.add(written));
-		written += utf16_3_to_utf8(c, dst.add(written));
-		written += utf16_3_to_utf8(d, dst.add(written));
-		Some(written)
-	}
-}
-
 /// Converts 16 UTF-32 codepoints in U+0080..=U+07FF to UTF-8.
 #[inline(always)]
 pub unsafe fn utf32_2x16_to_utf8(src: *const u32, dst: *mut u8) -> bool {
@@ -1105,7 +1126,7 @@ pub unsafe fn utf32_2x16_to_utf8(src: *const u32, dst: *mut u8) -> bool {
 
 /// Converts 16 UTF-32 codepoints in U+0800..=U+FFFF to UTF-8.
 #[inline(always)]
-pub unsafe fn utf32_3x16_to_utf8(src: *const u32, dst: *mut u8) -> bool {
+pub unsafe fn utf32_3x16_to_utf8<const STRICT: bool>(src: *const u32, dst: *mut u8) -> bool {
 	// SAFETY: callers guarantee 16 readable units and 48 writable bytes.
 	let (a, b, c, d) = unsafe {
 		(load_u32x4(src), load_u32x4(src.add(4)), load_u32x4(src.add(8)), load_u32x4(src.add(12)))
@@ -1114,6 +1135,12 @@ pub unsafe fn utf32_3x16_to_utf8(src: *const u32, dst: *mut u8) -> bool {
 	let max = a.simd_max(b).simd_max(c.simd_max(d)).reduce_max();
 	if min < 0x0800 || max > 0xffff {
 		return false;
+	}
+	if STRICT && max >= 0xd800 && min <= 0xdfff {
+		let surrogate = |v: Simd<u32, 4>| (v ^ Simd::splat(0xd800)).simd_lt(Simd::splat(0x800));
+		if (surrogate(a) | surrogate(b) | surrogate(c) | surrogate(d)).any() {
+			return false;
+		}
 	}
 	let lo = combine_u16x4(a.cast(), b.cast());
 	let hi = combine_u16x4(c.cast(), d.cast());
@@ -1143,14 +1170,6 @@ pub unsafe fn utf32_4x16_to_utf8(src: *const u32, dst: *mut u8) -> bool {
 		store_u8x16(dst.add(48), pack_utf8_4x4(d));
 	}
 	true
-}
-
-/// Converts one UTF-32 block with AVX-512 byte compaction when available.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) unsafe fn utf32_mixed_16_to_utf8(src: *const u32, dst: *mut u8) -> Option<usize> {
-	// SAFETY: callers guarantee the fixed source and destination bounds.
-	unsafe { crate::x86::utf32_mixed_16_to_utf8(src, dst) }
 }
 
 /// Decodes an arbitrary one-to-three-byte UTF-8 block when the target has a

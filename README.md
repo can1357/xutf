@@ -49,6 +49,20 @@ roughly 1.5–2× ahead on typical text, and **3–10×** ahead on emoji-heavy i
   printable runs; `Utf8Decoder` takes the rest a byte at a time with
   maximal-subpart replacement. `plain_prefix` measures printable ASCII and
   `wide_run` decodes up to 16 two-cell CJK/Hangul characters at once.
+- **Incremental decoding with error handling** — `decode`, `Incomplete`,
+  `LossyDecoder` and `BufReadDecoder` split chunked input or a `BufRead` into
+  `&str` pieces borrowed from the input, malformed sequences replaced as
+  `String::from_utf8_lossy` does. Drop-in for the `utf-8` crate
+  (`use xutf as utf8;`). See the [decoder benchmarks](#incremental-utf-8-decoding)
+  for throughput by operation and input.
+- **Incremental UTF-8 encoding** — `Utf8Encoder::<Utf16>` and
+  `Utf8Encoder::<Utf32>` write into a caller's byte buffer, returning `&str`
+  without splitting a character. A UTF-16 pair can span feeds; `finish()`
+  reports a final unpaired high surrogate. Strict mode reports the offending
+  unit; `LossyEncoder` streams text with one U+FFFD per invalid unit.
+  `encode_chars` takes Rust `char` slices without revalidating them.
+  See the [encoder benchmarks](#incremental-utf-8-encoding) against `encoding_rs`
+  and `simdutf`.
 - **Text scanning in 64-unit SIMD blocks** — each block becomes one `u64` of
   matches that iterators pop bit by bit, so dense hits never restart a search:
   - `lines` / `lines_str` / `Text::split_lines` split on `LineEnds::Lf`
@@ -303,6 +317,56 @@ Highlights: graphemes 3.3–12.6× over `unicode-segmentation` (width included
 for free), wrap 6.4–27× over `textwrap`, fixed-width truncation O(cells) not
 O(bytes) (~8 ns to cut 80 cells off a 1 MiB line), equality at `memcmp`
 speed, and UTF-16 handled directly — no scratch `String`, no garbage.
+
+### Incremental UTF-8 decoding
+
+Ratios are xutf throughput divided by [`utf-8` 0.7.6](https://github.com/SimonSapin/rust-utf8)
+throughput; **1.00× is parity**. Both crates run the same operation on the same
+~1 MiB input. The two reader operations use an 8 KiB `BufReader`.
+
+**Apple M4 Max**
+
+| Operation | ASCII | Cyrillic | Mixed 1–4 byte | CJK | Sparse errors | Latin-1 | Random bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode`, walking every error | 1.89× | 5.00× | 3.70× | 5.56× | 3.67× | 1.18× | 1.82× |
+| `LossyDecoder`, one feed | 1.24× | 3.94× | 3.26× | 4.60× | 2.87× | 1.35× | 1.17× |
+| `LossyDecoder`, 1021-byte feeds | 1.09× | 2.95× | 2.81× | 3.81× | 2.89× | 1.34× | 1.15× |
+| `read_to_string_lossy` | 0.92× | 2.72× | 2.56× | 3.35× | 2.61× | 3.85× | 1.63× |
+| `next_strict` | 1.32× | 3.98× | 3.03× | 5.38× | 3.58× | 1.16× | 1.36× |
+
+**Intel Xeon w9-3495X**
+
+| Operation | ASCII | Cyrillic | Mixed 1–4 byte | CJK | Sparse errors | Latin-1 | Random bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode`, walking every error | 1.86× | 5.48× | 5.28× | 5.62× | 4.64× | 1.32× | 1.40× |
+| `LossyDecoder`, one feed | 1.42× | 4.25× | 4.38× | 5.76× | 4.41× | 1.52× | 1.18× |
+| `LossyDecoder`, 1021-byte feeds | 1.11× | 3.69× | 4.19× | 4.40× | 3.93× | 1.43× | 1.13× |
+| `read_to_string_lossy` | 1.22× | 4.17× | 3.86× | 4.53× | 3.83× | 3.03× | 1.69× |
+| `next_strict` | 1.13× | 4.55× | 4.82× | 5.31× | 4.48× | 1.44× | 1.16× |
+
+On upstream’s short-string lossy workload, the ratios were **1.11×** (M4 Max)
+and **1.02×** (Xeon). Reproduce on either host with
+`RUSTFLAGS="-C target-cpu=native" cargo bench --bench decode -- --detail`.
+
+### Incremental UTF-8 encoding
+
+Each cell is xutf throughput divided by the baseline on the same host;
+**1.00× is parity**. Lossy UTF-16 uses 1021-unit feeds, builds a `String`,
+and is compared with `encoding_rs` 0.8.35. Strict UTF-16 and UTF-32 write
+to preallocated buffers and are compared with validating `simdutf` 0.7.0.
+Only the lossy benchmark includes unpaired surrogates.
+
+| Host | Operation | ASCII | Cyrillic | Mixed | CJK | Emoji | Unpaired surrogates |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apple M4 Max | Lossy UTF-16 → `String` | 4.07× | 5.05× | 2.51× | 5.53× | 2.15× | 1.60× |
+| Apple M4 Max | Strict UTF-16 → UTF-8 | 2.26× | 1.15× | 1.40× | 2.61× | 1.97× | — |
+| Apple M4 Max | Strict UTF-32 → UTF-8 | 1.09× | 1.19× | 1.12× | 1.50× | 1.22× | — |
+| Xeon w9-3495X | Lossy UTF-16 → `String` | 3.60× | 8.36× | 3.53× | 4.31× | 3.83× | 1.01× |
+| Xeon w9-3495X | Strict UTF-16 → UTF-8 | 1.07× | 1.75× | 1.57× | 1.41× | 1.72× | — |
+| Xeon w9-3495X | Strict UTF-32 → UTF-8 | 1.76× | 2.51× | 2.21× | 1.89× | 6.25× | — |
+
+Reproduce on either host with
+`RUSTFLAGS="-C target-cpu=native" cargo bench --locked --bench encode -- --detail`.
 
 ## Quick start
 

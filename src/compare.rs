@@ -48,7 +48,7 @@ fn transcode_equal_stream<F: Encoding, T: Encoding>(
 		if capacity == 0 {
 			break;
 		}
-		let (read, written) = crate::native::transcode::<F, T>(src, &mut scratch[..capacity])?;
+		let (read, written) = crate::native::transcode::<F, T, false>(src, &mut scratch[..capacity])?;
 		if read == 0 {
 			break;
 		}

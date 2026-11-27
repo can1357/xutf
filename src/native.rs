@@ -1215,8 +1215,17 @@ fn ascii_pair_mask(a: Simd<u16, 8>, b: Simd<u16, 8>) -> usize {
 /// generic paths (ASCII lane masks, packed byte counts) and stream through
 /// the fixed block kernels, which validate their own input, so no window is
 /// ever probed twice.
+///
+/// With `STRICT`, stops before a unit that encodes no character (a lone
+/// surrogate, or a high one last) instead of encoding it permissively. Only
+/// the surrogate paths differ: every other path proves its window has none.
 #[inline(always)]
-fn utf16_to_utf8(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
+fn utf16_to_utf8<const STRICT: bool>(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
+	#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+	if STRICT {
+		let (i, o) = crate::neon_encode::utf16_to_utf8_prefix(src, dst);
+		return strict_finish(src, dst, i, o);
+	}
 	let accelerated: Option<(usize, usize)> = {
 		#[cfg(target_arch = "x86_64")]
 		{
@@ -1473,11 +1482,113 @@ fn utf16_to_utf8(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
 			}
 			continue;
 		}
+		// Validate mixed pairs across both halves before compacting them.
+		if let Some((read, written)) = mixed_pairs::<false>(v0, v1, &mut dst[o..]) {
+			i += read;
+			o += written;
+			continue;
+		}
+		if STRICT {
+			return strict_finish(src, dst, i, o);
+		}
 		if !scalar_step::<Utf16, Utf8>(src, dst, &mut i, &mut o) {
 			return (i, o);
 		}
 	}
+	if STRICT {
+		return strict_finish(src, dst, i, o);
+	}
 	scalar_finish::<Utf16, Utf8>(src, dst, i, o)
+}
+
+/// Encodes a block containing an ill-formed unit, replacing lone surrogates
+/// in registers rather than restarting the strict kernel at each one.
+#[inline]
+pub fn repair_utf16(mut src: &[u16], mut out: &mut [u8]) -> Option<(usize, usize)> {
+	let (units, capacity) = (src.len(), out.len());
+	while let Some(block) = src.first_chunk::<16>()
+		&& out.len() >= 52
+	{
+		let v0 = Simd::from_slice(block);
+		let v1 = Simd::from_slice(&block[8..]);
+		// The first block starts with an error. Once a whole block contains
+		// no surrogates, resume the faster ordinary encoding classes.
+		if units != src.len() {
+			let half = |v: Simd<u16, 8>| (v & Simd::splat(0xf800)).simd_eq(Simd::splat(0xd800));
+			if !(half(v0) | half(v1)).any() {
+				break;
+			}
+		}
+		let (read, written) = mixed_pairs::<true>(v0, v1, out).expect("lossy mode repairs each lane");
+		src = &src[read..];
+		out = &mut out[written..];
+	}
+	(src.len() < units).then_some((units - src.len(), capacity - out.len()))
+}
+
+/// Packs sixteen units of all widths, accepting only paired surrogates or
+/// replacing lone halves in lossy mode. A final high surrogate stays unread.
+#[inline(always)]
+fn mixed_pairs<const LOSSY: bool>(
+	v0: Simd<u16, 8>,
+	v1: Simd<u16, 8>,
+	dst: &mut [u8],
+) -> Option<(usize, usize)> {
+	type V = Simd<u16, 8>;
+	let prev0 = simd_swizzle!(V::splat(0), v0, [7, 8, 9, 10, 11, 12, 13, 14]);
+	let prev1 = simd_swizzle!(v0, v1, [7, 8, 9, 10, 11, 12, 13, 14]);
+	let high = |v: V| (v & V::splat(0xfc00)).simd_eq(V::splat(0xd800));
+	let low = |v: V| (v & V::splat(0xfc00)).simd_eq(V::splat(0xdc00));
+	let cut = usize::from(v1[7] & 0xfc00 == 0xd800);
+	let (v0, v1) = if LOSSY {
+		let next0 = simd_swizzle!(v0, v1, [1, 2, 3, 4, 5, 6, 7, 8]);
+		// A low sentinel leaves a final high in the two-byte class; its
+		// bytes are scratch and do not count toward `written`.
+		let next1 = simd_swizzle!(v1, V::splat(0xdc00), [1, 2, 3, 4, 5, 6, 7, 8]);
+		let repair = |v: V, prev: V, next: V| {
+			let bad = (low(v) & !high(prev)) | (high(v) & !low(next));
+			bad.select(V::splat(0xfffd), v)
+		};
+		(repair(v0, prev0, next0), repair(v1, prev1, next1))
+	} else {
+		if ((low(v0) ^ high(prev0)) | (low(v1) ^ high(prev1))).any() {
+			return None;
+		}
+		(v0, v1)
+	};
+	let (p0, n0, p1, n1) = crate::kernel::pack_utf16_pairs(v0, prev0);
+	let (p2, n2, p3, n3) = crate::kernel::pack_utf16_pairs(v1, prev1);
+	// Each compacted group takes at most 12 bytes: the last scratch store
+	// ends by byte 52, within the callers' headroom.
+	p0.copy_to_slice(dst);
+	p1.copy_to_slice(&mut dst[n0..]);
+	p2.copy_to_slice(&mut dst[n0 + n1..]);
+	p3.copy_to_slice(&mut dst[n0 + n1 + n2..]);
+	Some((16 - cut, n0 + n1 + n2 + n3 - 2 * cut))
+}
+
+/// UTF-16 to UTF-8 one character at a time from `(i, o)`, up to a unit that
+/// encodes no character (a high surrogate last included) or a full `dst`.
+#[inline(always)]
+fn strict_finish(src: &[u16], dst: &mut [u8], mut i: usize, mut o: usize) -> (usize, usize) {
+	while let Some(&unit) = src.get(i) {
+		let (code, units) = match unit & 0xfc00 {
+			0xd800 => match src.get(i + 1) {
+				Some(&low) if low & 0xfc00 == 0xdc00 => {
+					(0x10000 + ((u32::from(unit) & 0x3ff) << 10 | (u32::from(low) & 0x3ff)), 2)
+				},
+				_ => break,
+			},
+			0xdc00 => break,
+			_ => (u32::from(unit), 1),
+		};
+		if dst.len() - o < Utf8::encoded_length(code) {
+			break;
+		}
+		o += Utf8::encode(code, &mut dst[o..]);
+		i += units;
+	}
+	(i, o)
 }
 
 /// UTF-32 to UTF-8 with the same flat loop shape as [`utf16_to_utf8`].
@@ -1486,14 +1597,19 @@ fn utf16_to_utf8(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
 /// permissive scalar encoder emits them as three-byte forms, exactly like
 /// the vector packers.
 #[inline(always)]
-fn utf32_to_utf8(src: &[u32], dst: &mut [u8]) -> (usize, usize) {
+fn utf32_to_utf8<const STRICT: bool>(src: &[u32], dst: &mut [u8]) -> (usize, usize) {
 	let accelerated: Option<(usize, usize)> = {
 		#[cfg(target_arch = "x86_64")]
 		{
-			// SAFETY: the slices provide the reported source and destination
+			// SAFETY: the slices provide the reported readable and writable
 			// ranges.
 			unsafe {
-				crate::x86::utf32_to_utf8_prefix(src.as_ptr(), src.len(), dst.as_mut_ptr(), dst.len())
+				crate::x86::utf32_to_utf8_prefix::<STRICT>(
+					src.as_ptr(),
+					src.len(),
+					dst.as_mut_ptr(),
+					dst.len(),
+				)
 			}
 		}
 		#[cfg(not(target_arch = "x86_64"))]
@@ -1542,6 +1658,12 @@ fn utf32_to_utf8(src: &[u32], dst: &mut [u8]) -> (usize, usize) {
 		}
 		let x0 = (both & 0xffff_ffff) as u32;
 		let x1 = (both >> 32) as u32;
+		if STRICT && x0.max(x1) >= 0xd800 {
+			let surrogate = |v: Simd<u32, 8>| (v ^ Simd::splat(0xd800)).simd_lt(Simd::splat(0x800));
+			if x0.max(x1) > 0x10ffff || (surrogate(v0) | surrogate(v1)).any() {
+				break;
+			}
+		}
 		if x0 <= 0x7f {
 			// ASCII low half: flush it for free, then convert the high half
 			// alone so table work never covers ASCII units.
@@ -1634,7 +1756,7 @@ fn utf32_to_utf8(src: &[u32], dst: &mut [u8]) -> (usize, usize) {
 					&& dst.len() - o >= 48
 					// SAFETY: the loop bounds cover the fixed kernel block.
 					&& unsafe {
-						crate::kernel::utf32_3x16_to_utf8(src.as_ptr().add(i), dst.as_mut_ptr().add(o))
+						crate::kernel::utf32_3x16_to_utf8::<STRICT>(src.as_ptr().add(i), dst.as_mut_ptr().add(o))
 					} {
 					i += 16;
 					o += 48;
@@ -1699,6 +1821,19 @@ fn utf32_to_utf8(src: &[u32], dst: &mut [u8]) -> (usize, usize) {
 			return (i, o);
 		}
 	}
+	if STRICT {
+		for &unit in &src[i..] {
+			let Some(ch) = char::from_u32(unit) else {
+				break;
+			};
+			if dst.len() - o < ch.len_utf8() {
+				break;
+			}
+			o += ch.encode_utf8(&mut dst[o..]).len();
+			i += 1;
+		}
+		return (i, o);
+	}
 	scalar_finish::<Utf32, Utf8>(src, dst, i, o)
 }
 #[inline(always)]
@@ -1750,10 +1885,18 @@ const unsafe fn as_units_mut<T, U>(slice: &mut [T]) -> &mut [U] {
 
 /// Dispatch table for one native-endian specialized pair.
 #[inline(always)]
-fn transcode_impl<F: Encoding, T: Encoding>(
+fn transcode_impl<F: Encoding, T: Encoding, const STRICT: bool>(
 	src: &[F::Unit],
 	dst: &mut [T::Unit],
 ) -> Option<(usize, usize)> {
+	const {
+		assert!(
+			!STRICT
+				|| (matches!(F::KIND, crate::Kind::Utf16 | crate::Kind::Utf32)
+					&& matches!(T::KIND, crate::Kind::Utf8)),
+			"strict kernels encode UTF-16 or UTF-32 to UTF-8"
+		);
+	}
 	match (F::KIND, T::KIND) {
 		(crate::Kind::Utf8, crate::Kind::Utf16) => {
 			// SAFETY: sealed kinds pin units to u8/u16.
@@ -1765,7 +1908,7 @@ fn transcode_impl<F: Encoding, T: Encoding>(
 		},
 		(crate::Kind::Utf16, crate::Kind::Utf8) => {
 			// SAFETY: sealed kinds pin units to u16/u8.
-			Some(utf16_to_utf8(unsafe { as_units(src) }, unsafe { as_units_mut(dst) }))
+			Some(utf16_to_utf8::<STRICT>(unsafe { as_units(src) }, unsafe { as_units_mut(dst) }))
 		},
 		(crate::Kind::Utf16, crate::Kind::Utf32) => {
 			// SAFETY: sealed kinds pin units to u16/u32.
@@ -1773,7 +1916,7 @@ fn transcode_impl<F: Encoding, T: Encoding>(
 		},
 		(crate::Kind::Utf32, crate::Kind::Utf8) => {
 			// SAFETY: sealed kinds pin units to u32/u8.
-			Some(utf32_to_utf8(unsafe { as_units(src) }, unsafe { as_units_mut(dst) }))
+			Some(utf32_to_utf8::<STRICT>(unsafe { as_units(src) }, unsafe { as_units_mut(dst) }))
 		},
 		(crate::Kind::Utf32, crate::Kind::Utf16) => {
 			// SAFETY: sealed kinds pin units to u32/u16.
@@ -1791,8 +1934,11 @@ fn transcode_impl<F: Encoding, T: Encoding>(
 /// per call picks the widest: the AVX-512 copy lowers the 64-lane masks to
 /// `vpmovb2m` and the table shuffles to `vpshufb`, which the baseline build
 /// cannot express.
+///
+/// `STRICT` (UTF-16/32 to UTF-8) stops before a unit that encodes no
+/// character instead of encoding it permissively.
 #[inline(always)]
-pub fn transcode<F: Encoding, T: Encoding>(
+pub fn transcode<F: Encoding, T: Encoding, const STRICT: bool>(
 	src: &[F::Unit],
 	dst: &mut [T::Unit],
 ) -> Option<(usize, usize)> {
@@ -1802,18 +1948,18 @@ pub fn transcode<F: Encoding, T: Encoding>(
 	#[cfg(target_arch = "x86_64")]
 	{
 		#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
-		fn wide512<F: Encoding, T: Encoding>(
+		fn wide512<F: Encoding, T: Encoding, const STRICT: bool>(
 			src: &[F::Unit],
 			dst: &mut [T::Unit],
 		) -> Option<(usize, usize)> {
-			transcode_impl::<F, T>(src, dst)
+			transcode_impl::<F, T, STRICT>(src, dst)
 		}
 		#[target_feature(enable = "avx2,bmi2")]
-		fn wide256<F: Encoding, T: Encoding>(
+		fn wide256<F: Encoding, T: Encoding, const STRICT: bool>(
 			src: &[F::Unit],
 			dst: &mut [T::Unit],
 		) -> Option<(usize, usize)> {
-			transcode_impl::<F, T>(src, dst)
+			transcode_impl::<F, T, STRICT>(src, dst)
 		}
 		if std::arch::is_x86_feature_detected!("avx512vbmi2")
 			&& std::arch::is_x86_feature_detected!("avx512vl")
@@ -1821,13 +1967,13 @@ pub fn transcode<F: Encoding, T: Encoding>(
 			&& std::arch::is_x86_feature_detected!("bmi2")
 		{
 			// SAFETY: runtime detection proved every enabled feature.
-			return unsafe { wide512::<F, T>(src, dst) };
+			return unsafe { wide512::<F, T, STRICT>(src, dst) };
 		}
 		if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi2")
 		{
 			// SAFETY: runtime detection proved every enabled feature.
-			return unsafe { wide256::<F, T>(src, dst) };
+			return unsafe { wide256::<F, T, STRICT>(src, dst) };
 		}
 	}
-	transcode_impl::<F, T>(src, dst)
+	transcode_impl::<F, T, STRICT>(src, dst)
 }

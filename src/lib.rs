@@ -39,6 +39,15 @@
 //!   [`valid_text_prefix`] (stopping at C0 controls and DEL as well),
 //!   [`Utf8Decoder`] for the bytes they leave, and the terminal printing fast
 //!   paths [`plain_prefix`] and [`wide_run`].
+//! - **Incremental, zero-copy decoding with error handling**: the `utf-8`
+//!   crate's API on the SIMD validator — [`decode`] splits a buffer at its
+//!   first malformed or cut-off sequence ([`DecodeError`], [`Incomplete`]),
+//!   [`LossyDecoder`] pushes the `&str` pieces of chunked input to a callback
+//!   and [`BufReadDecoder`] pulls them from a [`std::io::BufRead`].
+//! - **Incremental encoding into UTF-8**, the other direction: [`Utf8Encoder`]
+//!   encodes UTF-16 or UTF-32 cut anywhere (surrogate pairs included) into a
+//!   caller's buffer, strictly ([`EncodeError`]) or with U+FFFD for lone
+//!   surrogates, and [`LossyEncoder`] pushes the `&str` pieces to a callback.
 //! - **Strict stream decoding** from any [`std::io::BufRead`]
 //!   ([`BufReadCharsExt`]): batch-decoded `char` iteration in every supported
 //!   encoding, with errors that carry the offending bytes ([`ReadCharError`]).
@@ -80,12 +89,16 @@ extern crate alloc;
 mod bytes;
 mod compare;
 mod convert;
+mod decode;
+mod encode;
 mod encoding;
 mod find;
 mod grapheme;
 mod kernel;
 mod lines;
 mod native;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon_encode;
 mod normalize;
 mod offset;
 mod props;
@@ -116,6 +129,11 @@ pub use compare::{compare, compare_ignore_ascii_case, equals, equals_ignore_asci
 pub use convert::{
 	AsciiCase, TextBuf, to_string, transcode, transcode_into, transcode_with_case, transcoded_len,
 };
+pub use decode::{
+	BufReadDecoder, BufReadDecoderError, DecodeError, Incomplete, LossyDecoder,
+	REPLACEMENT_CHARACTER, decode,
+};
+pub use encode::{EncodeError, LossyEncoder, StreamEncode, Utf8Encoder, encode_chars};
 pub use encoding::{Codepoints, Encoding, Kind, chars, codepoints};
 pub use find::{
 	FindIter, find, find_ignore_ascii_case, find_ignore_ascii_case_str, find_iter,
