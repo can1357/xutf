@@ -156,6 +156,11 @@ pub fn skip_columns<E: Encoding>(input: &[E::Unit], columns: usize) -> (&[E::Uni
 				if pos == input.len() {
 					return (&input[pos..], width);
 				}
+				// The run filled the budget: only zero-width clusters may still
+				// be dropped, which the loop head decides.
+				if width >= columns {
+					continue;
+				}
 			}
 		}
 

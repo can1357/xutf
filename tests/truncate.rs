@@ -181,6 +181,14 @@ fn skip_columns_unit_cases() {
 	assert_eq!(xutf::skip_columns_str(identity, 1), ("b", 1));
 	assert_eq!(xutf::skip_columns_str("a界", 3), ("", 3));
 	assert_eq!(xutf::skip_columns_str("a界", 99), ("", 3));
+
+	// The plain-ASCII fast path stops exactly at the target column.
+	assert_eq!(xutf::skip_columns_str("abcdef", 2), ("cdef", 2));
+	// A held-back digit that VS16 widens stays intact, or goes whole when it
+	// straddles the target.
+	assert_eq!(xutf::skip_columns_str("ab1\u{fe0f}cd", 2), ("1\u{fe0f}cd", 2));
+	assert_eq!(xutf::skip_columns_str("ab1\u{fe0f}cd", 3), ("cd", 4));
+	assert_eq!(xutf::skip_columns_str("ab\u{301}cd", 2), ("cd", 2));
 }
 
 #[test]
