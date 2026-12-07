@@ -30,21 +30,9 @@ const unsafe fn load_u32x4(src: *const u32) -> Simd<u32, 4> {
 }
 
 #[inline(always)]
-const unsafe fn store_u16x8(dst: *mut u16, value: Simd<u16, 8>) {
-	// SAFETY: callers guarantee eight writable units.
-	unsafe { dst.cast::<[u16; 8]>().write_unaligned(*value.as_array()) }
-}
-
-#[inline(always)]
 const unsafe fn store_u16x16(dst: *mut u16, value: Simd<u16, 16>) {
 	// SAFETY: callers guarantee sixteen writable units.
 	unsafe { dst.cast::<[u16; 16]>().write_unaligned(*value.as_array()) }
-}
-
-#[inline(always)]
-const unsafe fn store_u32x4(dst: *mut u32, value: Simd<u32, 4>) {
-	// SAFETY: callers guarantee four writable units.
-	unsafe { dst.cast::<[u32; 4]>().write_unaligned(*value.as_array()) }
 }
 
 #[inline(always)]
@@ -623,54 +611,49 @@ pub unsafe fn utf8_3x16_to_utf32(src: *const u8, dst: *mut u32) -> bool {
 	true
 }
 
+/// Decodes 16 consecutive four-byte UTF-8 sequences, one per lane, or `None`
+/// unless every lead is `>= 0xf0` and every codepoint is supplementary.
+///
+/// Each sequence fills exactly one little-endian dword, so the payload fields
+/// are masked out in place instead of first deinterleaving lead and
+/// continuation bytes into separate vectors.
 #[inline(always)]
-fn decode_utf8_4x4(input: Simd<u8, 16>) -> Option<Simd<u32, 4>> {
-	let lead: Simd<u8, 4> = simd_swizzle!(input, [0, 4, 8, 12]);
-	if !lead.simd_ge(Simd::splat(0xf0)).all() {
+unsafe fn decode_utf8_4x16(src: *const u8) -> Option<Simd<u32, 16>> {
+	// SAFETY: callers guarantee 64 readable bytes.
+	let bytes = unsafe { Simd::<u8, 64>::from_slice(core::slice::from_raw_parts(src, 64)) };
+	let words = Simd::<u32, 16>::from_le_bytes(bytes);
+	if (words & Simd::splat(0xf0)).simd_ne(Simd::splat(0xf0)).any() {
 		return None;
 	}
-	let second: Simd<u8, 4> = simd_swizzle!(input, [1, 5, 9, 13]);
-	let third: Simd<u8, 4> = simd_swizzle!(input, [2, 6, 10, 14]);
-	let tail: Simd<u8, 4> = simd_swizzle!(input, [3, 7, 11, 15]);
-	Some(
-		((lead & Simd::splat(0x07)).cast::<u32>() << 18)
-			| ((second & Simd::splat(0x3f)).cast::<u32>() << 12)
-			| ((third & Simd::splat(0x3f)).cast::<u32>() << 6)
-			| (tail & Simd::splat(0x3f)).cast(),
-	)
-}
-
-#[inline(always)]
-unsafe fn store_surrogates(cp: Simd<u32, 4>, dst: *mut u16) {
-	let adjusted = cp - Simd::splat(0x10000);
-	let hi = ((adjusted >> 10) | Simd::splat(0xd800)).cast::<u16>();
-	let lo = ((adjusted & Simd::splat(0x03ff)) | Simd::splat(0xdc00)).cast::<u16>();
-	let pairs: Simd<u16, 8> = simd_swizzle!(hi, lo, [0, 4, 1, 5, 2, 6, 3, 7]);
-	// SAFETY: callers guarantee eight writable UTF-16 units.
-	unsafe { store_u16x8(dst, pairs) }
+	let cp = ((words & Simd::splat(0x07)) << 18)
+		| (((words >> 8) & Simd::splat(0x3f)) << 12)
+		| (((words >> 16) & Simd::splat(0x3f)) << 6)
+		| ((words >> 24) & Simd::splat(0x3f));
+	if cp.simd_le(Simd::splat(0xffff)).any() {
+		return None;
+	}
+	Some(cp)
 }
 
 /// Converts 16 consecutive four-byte UTF-8 sequences to UTF-16.
 #[inline(always)]
 pub unsafe fn utf8_4x16_to_utf16(src: *const u8, dst: *mut u16) -> bool {
-	// SAFETY: callers guarantee 64 readable bytes and 32 writable units.
-	let (a, b, c, d) = unsafe {
-		(load_u8x16(src), load_u8x16(src.add(16)), load_u8x16(src.add(32)), load_u8x16(src.add(48)))
-	};
-	let (Some(ca), Some(cb), Some(cc), Some(cd)) =
-		(decode_utf8_4x4(a), decode_utf8_4x4(b), decode_utf8_4x4(c), decode_utf8_4x4(d))
-	else {
+	// SAFETY: callers guarantee 64 readable bytes.
+	let Some(cp) = (unsafe { decode_utf8_4x16(src) }) else {
 		return false;
 	};
-	if ca.simd_min(cb).simd_min(cc.simd_min(cd)).reduce_min() <= 0xffff {
-		return false;
-	}
-	// SAFETY: each call writes eight units within the destination.
+	let adjusted = cp - Simd::splat(0x10000);
+	let hi = (adjusted >> 10) | Simd::splat(0xd800);
+	let lo = (adjusted & Simd::splat(0x03ff)) | Simd::splat(0xdc00);
+	// One surrogate pair per lane, the high unit first in memory.
+	#[cfg(target_endian = "little")]
+	let pairs = hi | (lo << 16);
+	#[cfg(target_endian = "big")]
+	let pairs = (hi << 16) | lo;
+	// SAFETY: callers guarantee 32 writable units.
 	unsafe {
-		store_surrogates(ca, dst);
-		store_surrogates(cb, dst.add(8));
-		store_surrogates(cc, dst.add(16));
-		store_surrogates(cd, dst.add(24));
+		dst.cast::<[u8; 64]>()
+			.write_unaligned(*pairs.to_ne_bytes().as_array());
 	}
 	true
 }
@@ -678,25 +661,12 @@ pub unsafe fn utf8_4x16_to_utf16(src: *const u8, dst: *mut u16) -> bool {
 /// Converts 16 consecutive four-byte UTF-8 sequences to UTF-32.
 #[inline(always)]
 pub unsafe fn utf8_4x16_to_utf32(src: *const u8, dst: *mut u32) -> bool {
-	// SAFETY: callers guarantee 64 readable bytes and 16 writable units.
-	let (a, b, c, d) = unsafe {
-		(load_u8x16(src), load_u8x16(src.add(16)), load_u8x16(src.add(32)), load_u8x16(src.add(48)))
-	};
-	let (Some(ca), Some(cb), Some(cc), Some(cd)) =
-		(decode_utf8_4x4(a), decode_utf8_4x4(b), decode_utf8_4x4(c), decode_utf8_4x4(d))
-	else {
+	// SAFETY: callers guarantee 64 readable bytes.
+	let Some(cp) = (unsafe { decode_utf8_4x16(src) }) else {
 		return false;
 	};
-	if ca.simd_min(cb).simd_min(cc.simd_min(cd)).reduce_min() <= 0xffff {
-		return false;
-	}
-	// SAFETY: each call writes four units within the destination.
-	unsafe {
-		store_u32x4(dst, ca);
-		store_u32x4(dst.add(4), cb);
-		store_u32x4(dst.add(8), cc);
-		store_u32x4(dst.add(12), cd);
-	}
+	// SAFETY: callers guarantee 16 writable units.
+	unsafe { store_u32x16(dst, cp) };
 	true
 }
 
